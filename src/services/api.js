@@ -1,5 +1,5 @@
 /**
- * Client for the TwoWay server: linked bank accounts (simulated), the SQLite order book and
+ * Client for the Tandem server: linked bank accounts (simulated), the SQLite order book and
  * matching, and settlement of unmatched remainders as USDC via Stellar Blockchain.
  *
  * Users never handle keys: linking a bank creates an invisible, server-held Stellar wallet, and
@@ -53,6 +53,13 @@ export const api = {
   // What this account sent and received (each row has direction: 'sent' | 'received').
   myTransactions: () => call('/accounts/me/transactions'),
 
+  // ---- cash out through a real anchor (SEP-1 / SEP-10 / SEP-24)
+  anchorInfo: () => call('/anchor'),
+  myWallet: () => call('/accounts/me/wallet'),
+  myCashouts: () => call('/accounts/me/cashouts'),
+  startCashout: (amount) => call('/accounts/me/cashouts', { body: { amount } }),
+  demoIncoming: (amount) => call('/demo/incoming', { body: { amount } }),
+
   // ---- cash in / cash out services (live from the Stellar Scout partner directory)
   ramps: (country) => call(country ? `/ramps?country=${encodeURIComponent(country)}` : '/ramps'),
 
@@ -73,6 +80,12 @@ export const api = {
   counterpartyOrder: (body) => call('/demo/counterparty-order', { body }),
 
   demoRecipient: (country) => call('/demo/recipient', { body: { country } }),
+  // Close leftover sandbox orders in these countries before a demo (real users' orders are untouched).
+  demoClear: (countries) => call('/demo/clear', { body: { countries } }),
+
+  // Random tests (Demo & Tests tab): orders between sandbox accounts, and their full details (plus routed legs).
+  demoTestOrder: (body) => call('/demo/test-order', { body }),
+  demoTestOrders: (ids) => call(`/demo/test-orders?ids=${encodeURIComponent(ids.join(','))}`),
 
   resetDemo: (seedCanonical) => call('/demo/reset', { body: { seedCanonical } }),
 };

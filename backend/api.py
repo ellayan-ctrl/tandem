@@ -13,10 +13,13 @@ from typing import Optional
 from fastapi import APIRouter, FastAPI, Request
 from fastapi.responses import JSONResponse
 
+from . import anchor
 from . import soroban as chain
 from .accounts import AccountService
-from .amounts import from_units, now_ms
-from .config import config
+from .amounts import format_units, from_units, now_ms
+from .cashouts import CashoutService
+from .cashouts import view as cashout_view
+from .config import ROOT, config
 from .errors import ChainError, HttpError
 from .orders import OrderService
 from .pricing import overseas_pricing
@@ -24,6 +27,7 @@ from .ramps import REGION_OF, ramps_for
 from .shared_data import FUNDING_KINDS, find_provider, mask_details
 
 log = logging.getLogger("twoway.api")
+_PAIRS = json.loads((ROOT / "shared" / "corridors.json").read_text())["pairs"]
 ANON_COUNTERPARTY = "Anonymous counterparty"
 
 
@@ -86,7 +90,7 @@ def _serialize_full(o: sqlite3.Row, fills: list) -> dict:
         "deadlineTimestamp": o["deadline_at"],
         "remainderPolicy": o["remainder_policy"],
         "transferType": o["transfer_type"],
-        # Routed legs (chain routing): the country the route skipped, e.g. Canada -> Nigeria via Kenya.
+        # Routed legs (chain routing): the country the route skipped, e.g. Canada -> European Union via United States.
         "routeVia": o["route_via"],
         "matchHistory": history,
         "escrowContractId": config.settlement_contract_id,
@@ -185,7 +189,7 @@ def _float(v) -> float:
         return math.nan
 
 
-def build_router(svc: OrderService, accounts: AccountService, kick_worker) -> APIRouter:
+def build_router(svc: OrderService, accounts: AccountService, kick_worker, cashouts: Optional[CashoutService] = None) -> APIRouter:
     r = APIRouter(prefix="/api")
 
     def account_of(req: Request):
@@ -383,6 +387,65 @@ def build_router(svc: OrderService, accounts: AccountService, kick_worker) -> AP
         # The counterparty is someone else: the caller only sees it anonymized.
         return {"order": one(req, order), "batches": [serialize_batch(m) for m in matches]}
 
+    # ------------------------------------------------- anchor cash-out (SEP-1 / SEP-10 / SEP-24)
+
+    @r.get("/anchor")
+    async def anchor_info():
+        """The connected anchor: name, network, supported SEPs and USDC cash-out limits (from its stellar.toml)."""
+        return await anchor.summary()
+
+    @r.get("/accounts/me/wallet")
+    async def my_wallet(req: Request):
+        """USDC held by this account's hidden wallet (received payouts not yet cashed out)."""
+        a = require_account(req)
+        return {"publicKey": a["wallet_public"], "usdc": float(format_units(await chain.usdc_balance(a["wallet_public"])))}
+
+    @r.get("/accounts/me/cashouts")
+    async def my_cashouts(req: Request):
+        a = require_account(req)
+        return [cashout_view(c) for c in cashouts.list_for(a["id"])]
+
+    @r.post("/accounts/me/cashouts")
+    async def start_cashout(req: Request):
+        """Start a SEP-24 cash-out: returns the anchor's own form URL for the user to complete."""
+        a = require_account(req)
+        c = await cashouts.start(a, str((await _body(req)).get("amount") or ""))
+        return cashout_view(c)
+
+    @r.post("/demo/incoming")
+    async def demo_incoming(req: Request):
+        """Demo: someone abroad (a sandbox account in a country paired with yours) sends you money through Tandem
+        with a 15-second window. Whatever doesn't match arrives in your wallet as USDC, ready to cash out."""
+        a = require_account(req)
+        b = await _body(req)
+        partners = [p["b"] if p["a"] == a["country"] else p["a"] for p in _PAIRS if a["country"] in (p["a"], p["b"])]
+        if not partners:
+            raise HttpError(400, f"{a['country']} has no country pair.")
+        frm = partners[0]
+        svc.expire_sandbox_orders([frm, a["country"]])  # leftovers from demos can't match it first
+        sender = await accounts.demo_account(frm)
+        order, _ = svc.place_for_account(sender, {
+            "senderName": sender["display_name"],
+            "recipientName": a["display_name"],
+            "recipientAddress": a["wallet_public"],
+            "fromCountry": frm,
+            "toCountry": a["country"],
+            "amount": str(b.get("amount") or "5"),
+            "deadlineMinutes": 0.25,
+            "remainderPolicy": "direct_stellar_fallback",
+            "notes": "Demo incoming transfer.",
+        })
+        return {"order": serialize_received(order, svc.fills_for(order["id"]))}
+
+    @r.post("/demo/clear")
+    async def demo_clear(req: Request):
+        """Before a demo: close leftover sandbox orders in these countries (real users' orders are untouched)."""
+        countries = [str(c) for c in ((await _body(req)).get("countries") or []) if str(c) in REGION_OF]
+        closed = svc.expire_sandbox_orders(countries)
+        if closed:
+            kick_worker()  # pay out their unmatched parts now
+        return {"closed": closed}
+
     @r.post("/demo/recipient")
     async def demo_recipient(req: Request):
         """A demo recipient wallet in a country (has a USDC trustline, so payouts can land). Used by
@@ -392,6 +455,69 @@ def build_router(svc: OrderService, accounts: AccountService, kick_worker) -> AP
             raise HttpError(400, "Unknown country.")
         acct = await accounts.demo_account(country)
         return {"name": acct["display_name"], "address": acct["wallet_public"]}
+
+    # ---- Random Test tab: orders between sandbox demo accounts, shown in full (they belong to no user)
+
+    @r.post("/demo/test-order")
+    async def demo_test_order(req: Request):
+        """Place one order from the demo account in fromCountry to the demo account in toCountry."""
+        b = await _body(req)
+        frm, to = str(b.get("fromCountry") or ""), str(b.get("toCountry") or "")
+        if frm not in REGION_OF or to not in REGION_OF or frm == to:
+            raise HttpError(400, "Choose two different known countries.")
+        seconds = _float(b.get("deadlineSeconds"))
+        if not math.isfinite(seconds):
+            raise HttpError(400, "deadlineSeconds is required.")
+        sender = await accounts.demo_account(frm)
+        recipient = await accounts.demo_account(to)
+        order, matches = svc.place_for_account(sender, {
+            "senderName": sender["display_name"],
+            "recipientName": recipient["display_name"],
+            "recipientAddress": recipient["wallet_public"],
+            "fromCountry": frm,
+            "toCountry": to,
+            "fromFlag": b.get("fromFlag"),
+            "toFlag": b.get("toFlag"),
+            "amount": str(b.get("amount") or ""),
+            "deadlineMinutes": seconds / 60,
+            "remainderPolicy": "direct_stellar_fallback",
+            "notes": "Random test order.",
+        })
+        return {
+            "order": serialize(order, svc.fills_for(order["id"]), order["sender_address"]),
+            "batches": [serialize_batch(m) for m in matches],
+        }
+
+    @r.get("/demo/test-orders")
+    async def demo_test_orders(req: Request):
+        """Full details for the given demo-account orders plus any routed legs created from them."""
+        ids = [i for i in (req.query_params.get("ids") or "").split(",") if i]
+        rows = []
+        for pid in ids[:20]:
+            try:
+                o = svc.get_by_public_id(pid)
+            except HttpError:
+                continue
+            owner = accounts.get(o["account_id"]) if o["account_id"] else None
+            if owner and owner["is_demo"]:
+                rows.append(o)
+        internal = [o["id"] for o in rows]
+        if internal:
+            marks = ",".join("?" * len(internal))
+            rows += svc.db.execute(
+                f"""SELECT * FROM orders WHERE transfer_type = 'routed'
+                      AND account_id IN (SELECT id FROM accounts WHERE is_demo = 1)
+                      AND (route_in_order_id IN ({marks}) OR route_out_order_id IN ({marks})) ORDER BY id""",
+                internal + internal,
+            ).fetchall()
+        return [
+            {**serialize(o, svc.fills_for(o["id"]), o["sender_address"]), "routeInOrderId": _public_id(o["route_in_order_id"]),
+             "routeOutOrderId": _public_id(o["route_out_order_id"])}
+            for o in rows
+        ]
+
+    def _public_id(internal_id):
+        return svc.get(internal_id)["public_id"] if internal_id else None
 
     @r.post("/demo/reset")
     async def reset(req: Request):

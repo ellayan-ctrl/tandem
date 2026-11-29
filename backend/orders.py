@@ -25,9 +25,10 @@ from .shared_data import find_provider, fx_for, validate_selection
 ACTIVE = "('open','partially_matched')"
 # Order types that wait in the book: user orders and routed legs created by chain routing.
 MATCHABLE = "('matched_pool','routed')"
-# A chain is only formed if both timers have at least this long left. (So windows under a minute
-# still match directly but are never chain-routed.)
-MIN_ROUTE_WINDOW_MS = 60_000
+# A chain is formed only while both timers are still open (this is just a margin for clock jitter).
+# Routing pays off even with seconds left: two cross-border payouts (A -> B, B -> C) become one
+# (A -> C) and B is paid locally, so short windows (e.g. 15 s) route too. Expired orders never route.
+MIN_ROUTE_WINDOW_MS = 1_000
 # Shortest matching window: 15 seconds.
 MIN_WINDOW_MINUTES = 0.25
 POLICIES = ("direct_stellar_fallback", "refund_to_sender", "convert_to_fiat_bank")
@@ -365,6 +366,23 @@ class OrderService:
         with transaction(self.db):
             for oid in ids:
                 self.db.execute(f"UPDATE orders SET deadline_at = ? WHERE id = ? AND status IN {ACTIVE}", (now, oid))
+
+    def expire_sandbox_orders(self, countries: List[str]) -> int:
+        """Close the matching windows of SANDBOX (demo-account) orders touching these countries, so leftovers
+        from earlier demos can't match a new demo first. Their unmatched parts then pay out as usual. Real
+        users' orders are never touched. Returns how many were closed."""
+        if not countries:
+            return 0
+        now = now_ms()
+        marks = ",".join("?" * len(countries))
+        with transaction(self.db):
+            cur = self.db.execute(
+                f"""UPDATE orders SET deadline_at = ? WHERE status IN {ACTIVE} AND deadline_at > ?
+                      AND account_id IN (SELECT id FROM accounts WHERE is_demo = 1)
+                      AND (from_country IN ({marks}) OR to_country IN ({marks}))""",
+                (now, now, *countries, *countries),
+            )
+        return cur.rowcount
 
     def active_ids_in_pair(self, a: str, b: str) -> List[int]:
         rows = self.db.execute(
