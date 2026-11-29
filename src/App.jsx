@@ -3,14 +3,14 @@ import { Header } from './components/Header';
 import { SendTransferForm } from './components/SendTransferForm';
 import { TransactionDashboard } from './components/TransactionDashboard';
 import { CorridorVisualizer } from './components/CorridorVisualizer';
-import { ProtocolDocs } from './components/ProtocolDocs';
 import { NettingCalculator } from './components/NettingCalculator';
 import { OrderReceiptModal } from './components/OrderReceiptModal';
 import { BankAccountModal } from './components/BankAccountModal';
 import { GuidedTourModal } from './components/GuidedTourModal';
 import { MyTransactions } from './components/MyTransactions';
-import { AutoDemo } from './components/AutoDemo';
-import { CORRIDORS } from './data/mockData';
+import { DemoTests } from './components/DemoTests';
+import { RUN_OPTIONS, RunCard } from './components/RunCard';
+import { CORRIDORS, FLAGS, partnersOf } from './data/corridors';
 
 import { fetchLiveNetworkStatus } from './services/stellarTestnet';
 import { api, getAccountToken, setAccountToken } from './services/api';
@@ -31,7 +31,14 @@ export default function App() {
   };
   const [latestLedger, setLatestLedger] = useState(0);
   const [contractId, setContractId] = useState(null);
-  const [demoOpen, setDemoOpen] = useState(false);
+  // The demo/test running in the floating card (Demo & Tests tab), and finished random-test runs.
+  const [activeRun, setActiveRun] = useState(null); // { id, key }
+  const [testHistory, setTestHistory] = useState([]);
+  const watchTabOf = (id) => RUN_OPTIONS.find((o) => o.id === id)?.watchTab ?? 'dashboard';
+  const startRun = (id) => {
+    setActiveRun({ id, key: Date.now() }); // a new key restarts the card's runner
+    setActiveTab(watchTabOf(id)); // watch it happen live
+  };
 
   // Auto demo with no account linked: link a sandbox Canada account for this browser.
   const ensureDemoAccount = async () => {
@@ -219,8 +226,8 @@ export default function App() {
           o.transferType !== 'direct_instant' &&
           (o.status === 'open' || o.status === 'partially_matched'),
       );
-      const fromCountry = mine?.toCountry ?? 'Kenya';
-      const toCountry = mine?.fromCountry ?? 'Canada';
+      const fromCountry = mine?.toCountry ?? CORRIDORS[0].countryB.name;
+      const toCountry = mine?.fromCountry ?? CORRIDORS[0].countryA.name;
       const amount = mine ? Math.max(0.01, Math.round(mine.remainingAmount * 60) / 100) : 2;
       showToast('Placing an anonymous counterparty order (first time sets up demo accounts, ~10s)...');
       const { batches } = await api.counterpartyOrder({
@@ -244,9 +251,10 @@ export default function App() {
       );
     });
 
-  // Demo: an anonymous order ONWARD from your destination to a third country (e.g. you send Canada -> Kenya,
-  // someone sends Kenya -> Nigeria). Chain routing pays your recipient locally in Kenya and turns your money
-  // into one routed Canada -> Nigeria transfer, matched locally if possible, otherwise sent via Stellar at expiry.
+  // Demo: an anonymous order ONWARD from your destination to a third country (e.g. you send Canada -> United States,
+  // someone sends United States -> European Union). Chain routing pays your recipient locally in the US and turns
+  // your money into one routed Canada -> European Union transfer, matched locally if possible, otherwise sent via
+  // Stellar at expiry. The third country is one of the app's pairs with your destination.
   const handleSimulateOnwardOrder = () =>
     withToast(async () => {
       const mine = orders.find(
@@ -257,19 +265,15 @@ export default function App() {
           (o.status === 'open' || o.status === 'partially_matched'),
       );
       if (!mine) throw new Error('Place a Transfer Matching order first, then simulate an onward order from its destination.');
-      const flagOf = {};
-      CORRIDORS.forEach((c) => {
-        flagOf[c.countryA.name] = c.countryA.flag;
-        flagOf[c.countryB.name] = c.countryB.flag;
-      });
-      const third = ['Nigeria', 'Philippines', 'Kenya', 'Canada', 'Argentina'].find((c) => c !== mine.fromCountry && c !== mine.toCountry);
+      const third = partnersOf(mine.toCountry).find((c) => c !== mine.fromCountry);
+      if (!third) throw new Error(`${mine.toCountry} has no other country pair to route onward to.`);
       const amount = Math.max(0.01, Math.round(mine.remainingAmount * 60) / 100);
       showToast(`Placing an anonymous ${mine.toCountry} → ${third} order (first time sets up demo accounts, ~10s)...`);
       const { batches } = await api.counterpartyOrder({
         fromCountry: mine.toCountry,
         toCountry: third,
         fromFlag: mine.toFlag,
-        toFlag: flagOf[third],
+        toFlag: FLAGS[third],
         amount: amount.toFixed(2),
       });
       const fresh = await api.orders();
@@ -311,11 +315,15 @@ export default function App() {
   const activeOrdersCount = orders.filter((o) => o.status === 'open' || o.status === 'partially_matched').length;
 
   return (
-    <div className="min-h-screen bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 flex flex-col font-sans transition-colors selection:bg-slate-900 selection:text-white">
-      {/* Toast Notification */}
+    <div className="min-h-screen bg-ground text-ink flex flex-col font-sans">
+      {/* Toast */}
       {toastNotification && (
-        <div className="fixed bottom-6 right-6 z-50 bg-slate-900 text-white dark:bg-white dark:text-slate-900 px-4 py-2.5 rounded-lg shadow-xl text-xs font-semibold flex items-center gap-2 border border-slate-700 dark:border-slate-300 animate-in fade-in slide-in-from-bottom-2 duration-200">
-          <Check className="w-4 h-4 text-emerald-400 dark:text-emerald-600 shrink-0" />
+        <div
+          role="status"
+          aria-live="polite"
+          className="fixed bottom-4 right-4 left-4 sm:left-auto sm:max-w-md z-50 bg-ink text-white pl-3.5 pr-4 py-3 rounded-sm shadow-[0_8px_24px_rgb(15_34_51/0.28)] text-sm flex items-start gap-2.5"
+        >
+          <Check className="w-4 h-4 mt-0.5 text-emerald-300 shrink-0" aria-hidden="true" />
           <span>{toastNotification}</span>
         </div>
       )}
@@ -330,18 +338,6 @@ export default function App() {
         latestLedger={latestLedger}
         onOpenTour={() => setTourOpen(true)}
         contractId={contractId}
-        onOpenDemoModal={() => setDemoOpen(true)}
-      />
-
-      <AutoDemo
-        open={demoOpen}
-        onClose={() => setDemoOpen(false)}
-        account={account}
-        corridors={CORRIDORS}
-        ensureAccount={ensureDemoAccount}
-        onRefresh={() => Promise.all([refreshOrders(), refreshAccount()])}
-        onNavigate={setActiveTab}
-        onSelectOrder={(order) => setInspectingOrder(order)}
       />
 
       {/* Main Viewport Content */}
@@ -350,6 +346,7 @@ export default function App() {
           <SendTransferForm
             corridors={CORRIDORS}
             account={account}
+            orders={orders}
             onLinkBank={(kind) => openAccountModal(true, kind ?? null)}
             onOrderCreated={handleOrderCreated}
             onNavigateToDashboard={() => setActiveTab('dashboard')}
@@ -394,8 +391,22 @@ export default function App() {
 
         {activeTab === 'calculator' && <NettingCalculator corridors={CORRIDORS} />}
 
-        {activeTab === 'docs' && <ProtocolDocs />}
+        {activeTab === 'demo' && (
+          <DemoTests activeRun={activeRun} onRun={startRun} onShowRun={() => setActiveTab(watchTabOf(activeRun.id))} testHistory={testHistory} />
+        )}
       </main>
+
+      {/* The running demo/test: steps and progress, on top of whichever tab shows it live. */}
+      <RunCard
+        run={activeRun}
+        onClose={() => setActiveRun(null)}
+        account={account}
+        corridors={CORRIDORS}
+        ensureAccount={ensureDemoAccount}
+        onRefresh={() => Promise.all([refreshOrders(), refreshAccount()])}
+        onSelectOrder={(order) => setInspectingOrder(order)}
+        onFinished={(r) => setTestHistory((h) => [r, ...h])}
+      />
 
       {/* Settlement Audit Report & Receipt Modal */}
       <OrderReceiptModal
@@ -429,37 +440,17 @@ export default function App() {
       />
 
       {/* Footer */}
-      <footer className="border-t border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 py-6 mt-12 transition-colors">
-        <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 flex flex-col sm:flex-row items-center justify-between gap-4 text-xs text-slate-500">
-          <div className="flex items-center gap-2">
-            <span className="font-semibold text-slate-800 dark:text-slate-200">TwoWay</span>
-            <span>·</span>
-            <span>Stellar Testnet</span>
-            <span>·</span>
-            <span className="font-mono-numbers">Ledger #{latestLedger}</span>
-            <span>·</span>
-            <button onClick={() => setTourOpen(true)} className="hover:underline text-slate-600 dark:text-slate-400">
-              Interactive Tour
+      <footer className="border-t border-slate-200 py-6">
+        <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 flex flex-wrap items-center justify-between gap-x-6 gap-y-2 text-sm text-slate-600">
+          <span>
+            <span className="font-semibold text-ink">Tandem</span> · Send together, save together.
+          </span>
+          <span className="flex flex-wrap items-center gap-x-4 gap-y-1">
+            <span>Stellar testnet{latestLedger ? ` · ledger ${latestLedger.toLocaleString('en-US')}` : ''}</span>
+            <button onClick={() => setTourOpen(true)} className="font-medium text-ink hover:underline">
+              How Tandem works
             </button>
-          </div>
-
-          <div className="flex items-center gap-4">
-            <button onClick={() => openAccountModal()} className="hover:text-slate-900 dark:hover:text-white transition-colors">
-              Bank Account
-            </button>
-            <button onClick={() => setActiveTab('dashboard')} className="hover:text-slate-900 dark:hover:text-white transition-colors">
-              Live Orders
-            </button>
-            <button onClick={() => setActiveTab('mine')} className="hover:text-slate-900 dark:hover:text-white transition-colors">
-              My Transactions
-            </button>
-            <button onClick={() => setActiveTab('corridors')} className="hover:text-slate-900 dark:hover:text-white transition-colors">
-              Transaction History
-            </button>
-            <button onClick={() => setActiveTab('docs')} className="hover:text-slate-900 dark:hover:text-white transition-colors">
-              Documentation
-            </button>
-          </div>
+          </span>
         </div>
       </footer>
     </div>
